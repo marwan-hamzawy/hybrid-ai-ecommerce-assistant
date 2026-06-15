@@ -486,6 +486,9 @@ def _product_matches_constraints(product, constraints):
         elif c == "high calcium":
             if nutrients.get("calcium_g_per_100g", 0) < 0.1:
                 return False
+        elif c in ("high fiber", "high fibre"):
+            if nutrients.get("fiber_g_per_100g", 0) < 3:
+                return False
         elif c == "high magnesium":
             if nutrients.get("magnesium_g_per_100g", 0) < 0.05:
                 return False

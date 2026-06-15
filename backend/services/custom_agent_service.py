@@ -26,6 +26,63 @@ FRONTEND_CONSTRAINT_MAP = {
     "high calcium": "high calcium",
 }
 
+WRITTEN_CONSTRAINT_PATTERNS = [
+    (re.compile(r"\b(high|rich in|good source of|packed with)\s+proteins?\b"), "high protein"),
+    (re.compile(r"\blow\s+fat\b"), "low fat"),
+    (re.compile(r"\blow\s+sugars?\b"), "low sugar"),
+    (re.compile(r"\b(high|rich in|good source of|packed with)\s+fib(?:er|re)\b"), "high fiber"),
+    (re.compile(r"\b(high|rich in|good source of|packed with)\s+calcium\b"), "high calcium"),
+    (re.compile(r"\b(high|rich in|good source of|packed with)\s+magnesium\b"), "high magnesium"),
+    (re.compile(r"\b(high|rich in|good source of|packed with)\s+zinc\b"), "high zinc"),
+    (re.compile(r"\bgluten[-\s]?free\b"), "gluten-free"),
+    (re.compile(r"\bvegan\b"), "vegan"),
+    (re.compile(r"\bnut[-\s]?free\b"), "nut-free"),
+]
+
+NEW_SEARCH_PHRASES = (
+    "give me",
+    "i want",
+    "i need",
+    "need",
+    "want",
+    "recommend",
+    "suggest",
+    "find",
+    "search",
+    "show me",
+    "looking for",
+)
+
+PRODUCT_CATEGORY_TERMS = (
+    "snack",
+    "snacks",
+    "cereal",
+    "cereals",
+    "popcorn",
+    "granola",
+    "chips",
+    "chip",
+    "bar",
+    "bars",
+    "biscuit",
+    "biscuits",
+    "cookie",
+    "cookies",
+    "chocolate",
+    "yogurt",
+    "yoghurt",
+    "milk",
+    "bread",
+    "toast",
+    "drink",
+    "drinks",
+    "juice",
+    "pasta",
+    "rice",
+    "kaito",
+    "gym",
+)
+
 NUTRIENT_NAME_TO_PAYLOAD_FIELD = {
     "calories": "energy-kcal_100g",
     "calorie": "energy-kcal_100g",
@@ -66,6 +123,24 @@ def map_frontend_constraints(selected: list[str] | None) -> list[str]:
     return [FRONTEND_CONSTRAINT_MAP[item] for item in selected if item in FRONTEND_CONSTRAINT_MAP]
 
 
+def extract_written_constraints(message: str) -> list[str]:
+    lowered = message.lower()
+    constraints = []
+    for pattern, constraint in WRITTEN_CONSTRAINT_PATTERNS:
+        if pattern.search(lowered) and constraint not in constraints:
+            constraints.append(constraint)
+    return constraints
+
+
+def merge_constraints(*constraint_groups: list[str]) -> list[str]:
+    merged = []
+    for group in constraint_groups:
+        for constraint in group:
+            if constraint not in merged:
+                merged.append(constraint)
+    return merged
+
+
 def clean_product_summary(product: dict[str, Any]) -> ProductSummary:
     brand = product.get("brand")
     if brand in (None, "", "N/A", "None", "null"):
@@ -88,9 +163,9 @@ class CustomAgentService:
 
     def handle_message(self, session_id: str, message: str, selected_constraints: list[str] | None = None) -> ModeResult:
         session = self.memory.get_or_create(session_id=session_id, mode="custom")
-        constraints = map_frontend_constraints(selected_constraints)
+        constraints = self.constraints_for_request(message, selected_constraints)
 
-        memory_result = self._answer_from_memory_if_applicable(message, session)
+        memory_result = None if self._is_new_product_search(message, session) else self._answer_from_memory_if_applicable(message, session)
         if memory_result is not None:
             result = memory_result
         else:
@@ -121,11 +196,15 @@ class CustomAgentService:
         return result
 
     def recommend(self, message: str, selected_constraints: list[str] | None = None) -> ModeResult:
-        constraints = map_frontend_constraints(selected_constraints)
+        constraints = self.constraints_for_request(message, selected_constraints)
         result = self.runner.run(message, health_constraints=constraints, verbose=False)
         products = self.valid_products_for_query(message, constraints, limit=2)
         answer = self._format_recommendation_answer(products)
         return ModeResult(answer=answer, products=products, raw=result)
+
+    @staticmethod
+    def constraints_for_request(message: str, selected_constraints: list[str] | None = None) -> list[str]:
+        return merge_constraints(map_frontend_constraints(selected_constraints), extract_written_constraints(message))
 
     @staticmethod
     def valid_products_for_query(message: str, constraints: list[str], limit: int = 2) -> list[ProductSummary]:
@@ -201,6 +280,33 @@ class CustomAgentService:
             return self._answer_nutrient_for_product(product, field)
 
         return None
+
+    def _is_new_product_search(self, message: str, session: ConversationSession) -> bool:
+        if not session.last_recommended_products:
+            return True
+
+        text = self._normalize_text(message)
+        if not text:
+            return False
+
+        reference = self._resolve_product_reference(message, session.last_recommended_products, session.discussed_product_id)
+        has_reference = reference.product is not None or reference.is_ambiguous
+        starts_as_nutrition_question = bool(
+            re.search(r"\b(how much|what is|what's|tell me|more nutrition|nutritional information)\b", text)
+        )
+        if has_reference and starts_as_nutrition_question:
+            return False
+        if self._has_product_reference(message) and not self._has_new_search_signal(text):
+            return False
+
+        return self._has_new_search_signal(text)
+
+    @staticmethod
+    def _has_new_search_signal(normalized_message: str) -> bool:
+        has_phrase = any(phrase in normalized_message for phrase in NEW_SEARCH_PHRASES)
+        has_product_term = any(re.search(rf"\b{re.escape(term)}\b", normalized_message) for term in PRODUCT_CATEGORY_TERMS)
+        has_written_constraint = bool(extract_written_constraints(normalized_message))
+        return (has_phrase and (has_product_term or has_written_constraint)) or has_product_term
 
     def answer_from_memory_payload(self, message: str, remembered_products: list[dict[str, Any]]) -> ModeResult:
         reference = self._resolve_product_reference(message, remembered_products)

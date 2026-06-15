@@ -8,7 +8,12 @@ from backend.api import chat as chat_api
 from backend.api.chat import get_custom_service, router
 from backend.services import notebook_pipeline
 from backend.services.conversation_memory import ConversationMemory
-from backend.services.custom_agent_service import CustomAgentService, NO_NUTRITION_INFO, map_frontend_constraints
+from backend.services.custom_agent_service import (
+    CustomAgentService,
+    NO_NUTRITION_INFO,
+    extract_written_constraints,
+    map_frontend_constraints,
+)
 from backend.services.quick_rag_service import NUTRITION_REDIRECT_MESSAGE, QuickRAGService
 from backend.services.security_guard import SENSITIVE_RESPONSE, is_sensitive_request
 
@@ -48,6 +53,16 @@ class Phase1BackendTests(unittest.TestCase):
     def test_product_rejects_failed_constraint(self):
         product = {"nutrients": {"sugars_g_per_100g": 9}, "labels": []}
         self.assertFalse(notebook_pipeline._product_matches_constraints(product, ["low sugar"]))
+
+    def test_product_matches_high_fiber_constraint(self):
+        matching = {"nutrients": {"fiber_g_per_100g": 12}, "labels": []}
+        failing = {"nutrients": {"fiber_g_per_100g": 1}, "labels": []}
+        self.assertTrue(notebook_pipeline._product_matches_constraints(matching, ["high fiber"]))
+        self.assertFalse(notebook_pipeline._product_matches_constraints(failing, ["high fiber"]))
+
+    def test_written_constraints_are_extracted_from_query_text(self):
+        constraints = extract_written_constraints("give me kaito snacks with high fibre like 12g and low fat")
+        self.assertEqual(constraints, ["low fat", "high fiber"])
 
     def test_quick_mode_blocks_nutrition_questions_before_retrieval(self):
         service = QuickRAGService.__new__(QuickRAGService)
@@ -327,6 +342,56 @@ class Phase1BackendTests(unittest.TestCase):
 
         self.assertEqual(service.runner.run.call_args_list[0].kwargs["health_constraints"], ["high protein"])
         self.assertEqual(service.runner.run.call_args_list[1].kwargs["health_constraints"], [])
+
+    def test_custom_new_search_with_nutrient_words_bypasses_memory(self):
+        service = self._custom_service_with_products([])
+        cereal_candidates = [
+            {"product_name": "Cereal A", "brand": None, "stable_id": 1, "payload": {"sugars_100g": 4}, "nutrients": {}, "labels": []},
+            {"product_name": "Cereal B", "brand": None, "stable_id": 2, "payload": {"sugars_100g": 7}, "nutrients": {}, "labels": []},
+        ]
+        gym_candidates = [
+            {
+                "product_name": "Gym Snack",
+                "brand": None,
+                "stable_id": 3,
+                "payload": {"proteins_100g": 20, "fat_100g": 2},
+                "nutrients": {"proteins_g_per_100g": 20, "fat_g_per_100g": 2},
+                "labels": [],
+            }
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", side_effect=[cereal_candidates, gym_candidates]):
+            service.handle_message("s8", "breakfast cereal", [])
+            result = service.handle_message("s8", "high protein and low fat snack for gym", [])
+
+        self.assertEqual(result.answer, "Recommended products:\n- Gym Snack")
+        self.assertEqual(service.runner.run.call_count, 2)
+        self.assertEqual(service.runner.run.call_args_list[1].kwargs["health_constraints"], ["high protein", "low fat"])
+
+    def test_custom_new_search_with_high_fibre_bypasses_memory(self):
+        service = self._custom_service_with_products([])
+        cereal_candidates = [
+            {"product_name": "Cereal A", "brand": None, "stable_id": 1, "payload": {"sugars_100g": 4}, "nutrients": {}, "labels": []},
+            {"product_name": "Cereal B", "brand": None, "stable_id": 2, "payload": {"sugars_100g": 7}, "nutrients": {}, "labels": []},
+        ]
+        snack_candidates = [
+            {
+                "product_name": "Kaito Fibre Snack",
+                "brand": "Kaito",
+                "stable_id": 4,
+                "payload": {"fiber_100g": 12},
+                "nutrients": {"fiber_g_per_100g": 12},
+                "labels": [],
+            }
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", side_effect=[cereal_candidates, snack_candidates]):
+            service.handle_message("s9", "breakfast cereal", [])
+            result = service.handle_message("s9", "give me kaito snacks with high fibre like 12g", [])
+
+        self.assertEqual(result.answer, "Recommended products:\n- Kaito Fibre Snack (Kaito)")
+        self.assertEqual(service.runner.run.call_count, 2)
+        self.assertEqual(service.runner.run.call_args_list[1].kwargs["health_constraints"], ["high fiber"])
 
     def test_custom_memory_isolated_by_session_id(self):
         service = self._custom_service_with_products([])
