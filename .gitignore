@@ -10,3 +10,13 @@ __pycache__/
 backend/.venv/
 
 *.ipynb
+
+*.ipynb
+backend/.env
+backend/.venv/
+node_modules/
+
+*.ipynb
+backend/.env
+backend/.venv/
+node_modules/

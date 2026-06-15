@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.api import chat as chat_api
 from backend.api.chat import get_custom_service, router
 from backend.services import notebook_pipeline
 from backend.services.conversation_memory import ConversationMemory
@@ -13,6 +14,16 @@ from backend.services.security_guard import SENSITIVE_RESPONSE, is_sensitive_req
 
 
 class Phase1BackendTests(unittest.TestCase):
+    def _custom_service_with_products(self, products):
+        service = CustomAgentService.__new__(CustomAgentService)
+        service.runner = Mock()
+        service.runner.run.return_value = {
+            "answer": "**Recommended Products** [Product 1] raw [Product 2] raw [Product 3] raw **Data Gaps** Nutrients/100g",
+            "retrieved_products": [],
+        }
+        service.memory = ConversationMemory()
+        return service
+
     def test_frontend_constraints_map_to_notebook_values(self):
         selected = ["high protein", "low sugar", "vegan", "unknown"]
         self.assertEqual(map_frontend_constraints(selected), ["high protein", "low sugar", "vegan"])
@@ -110,6 +121,7 @@ class Phase1BackendTests(unittest.TestCase):
         self.assertEqual(len(result.products), 2)
         self.assertEqual(result.products[0].product_name, "Protein One")
         self.assertIsNone(result.products[1].brand)
+        self.assertNotIn("agent answer", result.answer)
 
     def test_custom_mode_returns_fewer_than_two_after_filtering(self):
         service = CustomAgentService.__new__(CustomAgentService)
@@ -162,6 +174,184 @@ class Phase1BackendTests(unittest.TestCase):
         ]
         result = service.answer_from_memory_payload("what protein does it have?", products)
         self.assertEqual(result.answer, "Which product do you mean?")
+
+    def test_custom_public_answer_uses_only_structured_top_two(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {"product_name": "Cereal A", "brand": "Brand A", "stable_id": 1, "payload": {}, "nutrients": {}, "labels": []},
+            {"product_name": "Cereal B", "brand": "Brand B", "stable_id": 2, "payload": {}, "nutrients": {}, "labels": []},
+            {"product_name": "Cereal C", "brand": "Brand C", "stable_id": 3, "payload": {}, "nutrients": {}, "labels": []},
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            result = service.recommend("cereal", [])
+
+        self.assertEqual(len(result.products), 2)
+        self.assertEqual(result.answer, "Recommended products:\n- Cereal A (Brand A)\n- Cereal B (Brand B)")
+        for forbidden in ("**Recommended Products**", "Data Gaps", "Nutrients/100g", "[Product 3]", "raw"):
+            self.assertNotIn(forbidden, result.answer)
+
+    def test_custom_sugar_follow_up_resolves_first_product(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {
+                "product_name": "Cereal A",
+                "brand": "Brand A",
+                "stable_id": 1,
+                "payload": {"sugars_100g": 4},
+                "nutrients": {},
+                "labels": [],
+            },
+            {
+                "product_name": "Cereal B",
+                "brand": "Brand B",
+                "stable_id": 2,
+                "payload": {"sugars_100g": 7},
+                "nutrients": {},
+                "labels": [],
+            },
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            service.handle_message("s1", "breakfast cereal", [])
+            result = service.handle_message("s1", "How much sugar does the first product have?", [])
+
+        self.assertEqual(result.answer, "sugars_100g: 4")
+        self.assertEqual(service.runner.run.call_count, 1)
+
+    def test_custom_clarification_then_first_product_answers_pending_nutrient(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {
+                "product_name": "Cereal A",
+                "brand": "Brand A",
+                "stable_id": 1,
+                "payload": {"sugars_100g": 4},
+                "nutrients": {},
+                "labels": [],
+            },
+            {
+                "product_name": "Cereal B",
+                "brand": "Brand B",
+                "stable_id": 2,
+                "payload": {"sugars_100g": 7},
+                "nutrients": {},
+                "labels": [],
+            },
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            service.handle_message("s2", "breakfast cereal", [])
+            ambiguous = service.handle_message("s2", "How much sugar does it have?", [])
+            result = service.handle_message("s2", "the first product", [])
+
+        self.assertEqual(ambiguous.answer, "Which product do you mean?")
+        self.assertEqual(result.answer, "sugars_100g: 4")
+        self.assertEqual(service.runner.run.call_count, 1)
+
+    def test_custom_exact_remembered_product_name_resolves_before_retrieval(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {
+                "product_name": "Cereals",
+                "brand": None,
+                "stable_id": 1,
+                "payload": {"sugars_100g": 19},
+                "nutrients": {},
+                "labels": [],
+            },
+            {
+                "product_name": "Sky Cereals Breakfast",
+                "brand": None,
+                "stable_id": 2,
+                "payload": {"sugars_100g": 11.4},
+                "nutrients": {},
+                "labels": [],
+            },
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            service.handle_message("s3", "breakfast cereal", [])
+            result = service.handle_message("s3", "How much sugar is in Sky Cereals Breakfast?", [])
+
+        self.assertEqual(result.answer, "sugars_100g: 11.4")
+        self.assertEqual(service.runner.run.call_count, 1)
+
+    def test_custom_second_product_reference(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {"product_name": "Cereal A", "brand": None, "stable_id": 1, "payload": {"sugars_100g": 4}, "nutrients": {}, "labels": []},
+            {"product_name": "Cereal B", "brand": None, "stable_id": 2, "payload": {"sugars_100g": 7}, "nutrients": {}, "labels": []},
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            service.handle_message("s4", "breakfast cereal", [])
+            result = service.handle_message("s4", "How much sugar does the second product have?", [])
+
+        self.assertEqual(result.answer, "sugars_100g: 7")
+
+    def test_custom_it_and_that_product_use_discussed_product(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {"product_name": "Cereal A", "brand": None, "stable_id": 1, "payload": {"sugars_100g": 4, "proteins_100g": 8}, "nutrients": {}, "labels": []},
+            {"product_name": "Cereal B", "brand": None, "stable_id": 2, "payload": {"sugars_100g": 7, "proteins_100g": 10}, "nutrients": {}, "labels": []},
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            service.handle_message("s5", "breakfast cereal", [])
+            selected = service.handle_message("s5", "the first product", [])
+            it_result = service.handle_message("s5", "how much sugar does it have?", [])
+            that_result = service.handle_message("s5", "how much protein does that product have?", [])
+
+        self.assertEqual(selected.answer, "Selected product: Cereal A")
+        self.assertEqual(it_result.answer, "sugars_100g: 4")
+        self.assertEqual(that_result.answer, "proteins_100g: 8")
+        self.assertEqual(service.runner.run.call_count, 1)
+
+    def test_custom_constraints_do_not_leak_to_later_follow_up_search(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {
+                "product_name": "Protein Cereal",
+                "brand": None,
+                "stable_id": 1,
+                "payload": {"proteins_100g": 12},
+                "nutrients": {"proteins_g_per_100g": 12},
+                "labels": [],
+            }
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            service.handle_message("s6", "breakfast cereal", ["high protein"])
+            service.handle_message("s6", "sweetened popcorn", [])
+
+        self.assertEqual(service.runner.run.call_args_list[0].kwargs["health_constraints"], ["high protein"])
+        self.assertEqual(service.runner.run.call_args_list[1].kwargs["health_constraints"], [])
+
+    def test_custom_memory_isolated_by_session_id(self):
+        service = self._custom_service_with_products([])
+        candidates = [
+            {"product_name": "Cereal A", "brand": None, "stable_id": 1, "payload": {"sugars_100g": 4}, "nutrients": {}, "labels": []},
+            {"product_name": "Cereal B", "brand": None, "stable_id": 2, "payload": {"sugars_100g": 7}, "nutrients": {}, "labels": []},
+        ]
+
+        with patch("backend.services.custom_agent_service.smart_retrieve", return_value=candidates):
+            service.handle_message("s7-a", "breakfast cereal", [])
+            result = service.handle_message("s7-b", "How much sugar does the first product have?", [])
+
+        self.assertIn("Recommended products:", result.answer)
+
+    def test_custom_reset_endpoint_clears_backend_memory(self):
+        session = chat_api._memory.get_or_create("reset-session-test", "custom")
+        session.last_recommended_products = [{"product_name": "Cereal A", "payload": {"sugars_100g": 4}}]
+
+        app = FastAPI()
+        app.include_router(router)
+        client = TestClient(app)
+        response = client.post("/api/chat/custom/reset/reset-session-test")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(chat_api._memory.get_or_create("reset-session-test", "custom").last_recommended_products, [])
 
     def test_custom_api_returns_controlled_empty_input_error(self):
         app = FastAPI()

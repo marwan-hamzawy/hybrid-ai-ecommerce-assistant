@@ -2,7 +2,7 @@
 
 import { AnimatePresence, motion } from "framer-motion";
 import { Bot, Info, Maximize2, Minimize2, Send, X } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { nutritionChips } from "@/lib/data";
 import { countWords, limitWordsPreservingSpaces } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -191,6 +191,13 @@ function CustomChatMode() {
   const followWords = countWords(followUp);
   const canStart = selected.length > 0 || details.trim().length > 0;
 
+  useEffect(() => {
+    const currentSessionId = sessionId.current;
+    return () => {
+      void resetCustomSession(currentSessionId);
+    };
+  }, []);
+
   function toggleChip(chip: string) {
     setSelected((current) => (current.includes(chip) ? current.filter((item) => item !== chip) : [...current, chip]));
   }
@@ -200,30 +207,34 @@ function CustomChatMode() {
     const message = details.trim() || selected.join(" ");
     const summary = [selected.join(", "), details.trim()].filter(Boolean).join(" - ");
     setStarted(true);
-    await sendCustomMessage(message, summary || "Custom nutrition request");
+    await sendCustomMessage(message, summary || "Custom nutrition request", selected);
   }
 
   async function askFollowUp() {
     if (!followUp.trim() || followWords > 15) return;
     const question = followUp.trim();
     setFollowUp("");
-    await sendCustomMessage(question, question);
+    await sendCustomMessage(question, question, []);
   }
 
-  async function sendCustomMessage(message: string, displayText: string) {
+  async function sendCustomMessage(message: string, displayText: string, constraints: string[]) {
     if (isLoading) return;
 
     setIsLoading(true);
     setMessages((current) => [...current, { role: "user", text: displayText }, { role: "assistant", text: "Thinking..." }]);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
+
     try {
       const response = await fetch(`${getBackendBaseUrl()}/api/chat/custom`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           session_id: sessionId.current,
           message,
-          constraints: selected,
+          constraints,
         }),
       });
 
@@ -235,9 +246,15 @@ function CustomChatMode() {
       const answer = formatCustomAnswer(data.answer, data.products || []);
       setMessages((current) => [...current.slice(0, -1), { role: "assistant", text: answer }]);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "The assistant is temporarily unavailable. Please try again.";
+      const message =
+        error instanceof DOMException && error.name === "AbortError"
+          ? "The assistant took too long to respond. Please try again."
+          : error instanceof Error
+            ? error.message
+            : "The assistant is temporarily unavailable. Please try again.";
       setMessages((current) => [...current.slice(0, -1), { role: "assistant", text: message }]);
     } finally {
+      window.clearTimeout(timeoutId);
       setIsLoading(false);
     }
   }
@@ -354,8 +371,20 @@ function getBackendBaseUrl() {
   return process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
 }
 
+async function resetCustomSession(sessionId: string) {
+  try {
+    await fetch(`${getBackendBaseUrl()}/api/chat/custom/reset/${encodeURIComponent(sessionId)}`, {
+      method: "POST",
+      keepalive: true,
+    });
+  } catch {
+    // The backend may already be offline while the modal is closing.
+  }
+}
+
 function formatCustomAnswer(answer: string, products: CustomProduct[]) {
   const productLines = products
+    .slice(0, 2)
     .map((product) => {
       const brand = product.brand ? ` (${product.brand})` : "";
       return `- ${product.product_name}${brand}`;
@@ -366,9 +395,5 @@ function formatCustomAnswer(answer: string, products: CustomProduct[]) {
     return answer || "I could not find products that satisfy the selected constraints.";
   }
 
-  if (answer?.includes("Recommended products:")) {
-    return answer;
-  }
-
-  return `Recommended products:\n${productLines}${answer ? `\n\n${answer}` : ""}`;
+  return `Recommended products:\n${productLines}`;
 }

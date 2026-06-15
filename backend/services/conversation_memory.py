@@ -13,6 +13,7 @@ class ConversationSession:
     selected_constraints: list[str] = field(default_factory=list)
     last_recommended_products: list[dict[str, Any]] = field(default_factory=list)
     discussed_product_id: str | int | None = None
+    pending_nutrient_field: str | None = None
     nutritional_payload: dict[str, Any] = field(default_factory=dict)
     updated_at: float = field(default_factory=time.time)
 
