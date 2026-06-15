@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+qdrant-client
+sentence-transformers
+torch
+langchain
+langchain-core
+langchain-groq
+langgraph
+pydantic

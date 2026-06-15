@@ -1,0 +1,12 @@
+.next/
+node_modules/
+.tools/
+out/
+*.log
+.env*
+!.env.example
+__pycache__/
+*.py[cod]
+backend/.venv/
+
+*.ipynb
